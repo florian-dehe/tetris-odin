@@ -1,0 +1,6 @@
+
+# Sokol builds
+*.dll
+*.lib
+*.pdb
+*.exp
