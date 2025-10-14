@@ -3,8 +3,8 @@ package main
 import "base:runtime"
 import "core:fmt"
 import "core:c"
-import "core:log"
 
+import "core:math/rand"
 import "core:math/linalg"
 import "core:math/linalg/glsl"
 
@@ -20,9 +20,9 @@ import slog  "sokol/log"
 GAME_TICK_MS :: 100
 DOWN_INPUT_MAX_MS :: 400
 
-QUAD_SIZE :: 50.0
-GRID_WIDTH :: 8
-GRID_HEIGHT :: 12
+QUAD_SIZE :: 42.0
+GRID_WIDTH :: 12
+GRID_HEIGHT :: 18
 
 VIEWPORT_WIDTH :: (GRID_WIDTH * QUAD_SIZE)
 VIEWPORT_HEIGHT :: (GRID_HEIGHT * QUAD_SIZE)
@@ -51,12 +51,30 @@ Direction :: enum {
     WEST,
 }
 
+GridCheckResult :: enum {
+    NONE, BORDER, BOTTOM, OTHER_PIECE
+}
+
 Quad :: struct #packed {
     pos: Vec2,
     color: Vec3,
 }
 
+
+GridQuad :: struct {
+    color: Vec3,
+    active: bool,
+}
+
 dirs : [4]Direction = { .NORTH, .EAST, .SOUTH, .WEST }
+
+colors : [5]Vec3 = {
+    { 1.0, 0.1, 0.1 }, // RED
+    { 0.1, 1.0, 0.1 }, // GREEN
+    { 0.5, 0.1, 1.0 }, // PURPLE
+    { 0.1, 1.0, 1.0 }, // CYAN
+    { 1.0, 0.8, 0.1 }, // ORANGE
+}
 
 pieces : [Piece][8]c.char = {
     .I = { 
@@ -129,50 +147,105 @@ game : struct {
 
     down_timer: f64,
 
-    grid: [MAX_QUADS]Quad
+    grid: [GRID_HEIGHT][GRID_WIDTH]GridQuad
 }
 
 game_init :: proc () {
     state.ticker = 0.0
 
     game.piece = .L
-    game.position = { GRID_WIDTH / 2, GRID_HEIGHT - 1 }
     game.color = Vec3{ 1.0, 0.0, 0.0 }
+    game.position = { GRID_WIDTH / 2, GRID_HEIGHT - 1 }
     game.dir = 0
 }
 
 game_update :: proc () {
+    pos := game.position
+    dir := game.dir
 
+    // Inputs
     if input.up {
-        game.dir += 1
-        if game.dir >= len(dirs) {
-            game.dir = 0
+        dir += 1
+        if dir >= len(dirs) {
+            dir = 0
         }
     } else if input.down {
-        game.position.y += -1.0
+        pos.y += -1.0
         game.down_timer = 0.0 // reset down timer
     } else if input.left {
-        game.position.x += -1.0
+        pos.x += -1.0
     } else if input.right {
-        game.position.x += 1.0
+        pos.x += 1.0
     }
 
     game.down_timer += sapp.frame_duration()
 
     if (game.down_timer * 1000) > DOWN_INPUT_MAX_MS {
         game.down_timer = 0.0
-        game.position.y += -1.0
+        pos.y += -1.0
     }
 
-    if game.position.x < 0 {
-        game.position.x = 0
-    } else if game.position.x > GRID_WIDTH - 1 {
-        game.position = GRID_WIDTH -1
+    p := rotated_piece(game.piece, dirs[dir])
+
+    result := grid_collide_check(pos, p)
+    if result == .NONE {
+        game.position = pos
+        game.dir = dir
+    } else if result == .OTHER_PIECE || result == .BOTTOM {
+        
+        // Confirm piece on the grid
+        confirm_piece(game.position, game.dir, game.color)
+
+        // Remove full lines
+        rm_full_lines()
+
+        // Next piece
+        game.piece = rand.choice_enum(Piece)
+        game.color = rand.choice(colors[:])
+        game.position = { GRID_WIDTH / 2, GRID_HEIGHT - 1 }
+        game.dir = 0
+
+        // TODO: Check if next piece has enough space
     }
 }
 
+grid_collide_check :: proc (pos: Ivec2, piece: [4]Ivec2) -> GridCheckResult {
+    for vec in piece {
+        quad_pos := pos - vec
+
+        if quad_pos.x >= GRID_WIDTH {
+            return .BORDER
+        } else if quad_pos.x < 0 {
+            return .BORDER
+        } else if quad_pos.y < 0 {
+            return .BOTTOM
+        } else if quad_pos.y >= GRID_HEIGHT {
+            return .BORDER
+        }
+
+        if game.grid[quad_pos.y][quad_pos.x].active {
+            return .OTHER_PIECE
+        }
+    }
+    return .NONE
+}
+
 game_draw :: proc () {
-    draw_piece_at(game.piece, game.position, game.color, dirs[game.dir])
+    // Draw piece
+    for vec in rotated_piece(game.piece, dirs[game.dir]) {
+        draw_quad(game.position - vec, game.color)
+    }
+
+    // Draw grid
+    for y := 0; y < GRID_HEIGHT; y += 1 {
+        for x := 0; x < GRID_WIDTH; x += 1 {
+            quad := game.grid[y][x]
+
+            if quad.active {
+                draw_quad(Ivec2{ x, y }, quad.color)
+            }
+        }
+    }
 }
 
 draw_quad :: proc (pos: Ivec2, color: Vec3) {
@@ -183,7 +256,25 @@ draw_quad :: proc (pos: Ivec2, color: Vec3) {
     state.curr_quad_number += 1
 }
 
-get_piece_dir :: proc (i: int, dir: Direction) -> Ivec2 {
+rotated_piece :: proc (p: Piece, dir: Direction) -> [4]Ivec2 {
+    pattern := pieces[game.piece]
+
+    result : [4]Ivec2
+    idx := 0
+
+    for i := 0; i < 8; i += 1 {
+        p := pattern[i]
+
+        if p == 'x' {
+            result[idx] = get_rotated_coord(i, dir) 
+            idx += 1
+        }
+    }
+
+    return result
+}
+
+get_rotated_coord :: proc (i: int, dir: Direction) -> Ivec2 {
     vec: Ivec2
 
     switch dir {
@@ -204,21 +295,45 @@ get_piece_dir :: proc (i: int, dir: Direction) -> Ivec2 {
     return vec
 }
 
-draw_piece_at :: proc (piece: Piece, pos: Ivec2, color: Vec3, dir: Direction) {
-    pattern := pieces[piece]
-    for i := 0; i < 8; i += 1 {
-        x, y: int
+confirm_piece :: proc (position: Ivec2, direction: int, color: Vec3) {
+    for vec in rotated_piece(game.piece, dirs[direction]) {
+        pos := position - vec
 
-        vec := get_piece_dir(i, dir)
+        game.grid[pos.y][pos.x].color = color
+        game.grid[pos.y][pos.x].active = true
+    }
+}
 
-        p := pattern[i]
+rm_full_lines :: proc () {
+    for y := 0; y < GRID_HEIGHT; y += 1 {
 
-        if p == 'x' {
-            qpos: Ivec2 = { pos.x + vec.x, pos.y - vec.y }
-            draw_quad(qpos, color)
+        complete := true
+        for x := 0; x < GRID_WIDTH; x += 1 {
+            if !game.grid[y][x].active {
+                complete = false
+                break
+            }
+        }
+
+        if complete {
+            for line := y; line < GRID_HEIGHT; line += 1 {
+                for lineX := 0; lineX < GRID_WIDTH; lineX += 1 {
+
+                    up_value: GridQuad 
+                    if line + 1 == GRID_HEIGHT {
+                        up_value = GridQuad{ Vec3{ 0, 0, 0 }, false }
+                    } else {
+                        up_value = game.grid[line+1][lineX]
+                    }
+                    game.grid[line][lineX] = up_value
+                }
+            }
+
+            y -= 1 // for neighbor lines
         }
     }
 }
+
 
 init :: proc "c" () {
     context = runtime.default_context()
