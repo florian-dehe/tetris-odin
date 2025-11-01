@@ -1,34 +1,24 @@
 package main
 
-import "base:runtime"
-import "core:fmt"
-import "core:c"
-
 import "core:math/rand"
-import "core:math/linalg"
-import "core:math/linalg/glsl"
 
+import sdl "vendor:sdl3"
+import sdl_img "vendor:sdl3/image"
 
-import stbi "vendor:stb/image"
+GAME_FPS :: 23
+GAME_TICKS_PER_FRAME :: 1000 / GAME_FPS
+DOWN_INPUT_MAX_MS :: GAME_TICKS_PER_FRAME * 10
 
-import sapp  "sokol/app"
-import sg    "sokol/gfx"
-import sglue "sokol/glue"
-import slog  "sokol/log"
-
-
-GAME_TICK_MS :: 100
-DOWN_INPUT_MAX_MS :: 400
-
-QUAD_SIZE :: 42.0
+QUAD_SIZE :: 42
 GRID_WIDTH :: 12
 GRID_HEIGHT :: 18
+
+SPRITE_SIZE :: 16
 
 VIEWPORT_WIDTH :: (GRID_WIDTH * QUAD_SIZE)
 VIEWPORT_HEIGHT :: (GRID_HEIGHT * QUAD_SIZE)
 
 MAX_QUADS :: (GRID_WIDTH * GRID_HEIGHT)
-
 
 Vec3 :: [3]f32
 Vec2 :: [2]f32
@@ -76,7 +66,7 @@ colors : [5]Vec3 = {
     { 1.0, 0.8, 0.1 }, // ORANGE
 }
 
-pieces : [Piece][8]c.char = {
+pieces : [Piece][8]u8 = {
     .I = { 
         'x', '-',
         'x', '-',
@@ -129,14 +119,10 @@ input : struct {
 }
 
 state : struct {
-    pass_action: sg.Pass_Action,
-    pip: sg.Pipeline,
-    bind: sg.Bindings,
-
-    ticker: f64, // to limit framerate
-
-    quads: [MAX_QUADS]Quad,
-    curr_quad_number: i32
+    win: ^sdl.Window,
+    ren: ^sdl.Renderer,
+    tex_atlas: ^sdl.Texture,
+    quit: bool,
 }
 
 game : struct {
@@ -145,18 +131,30 @@ game : struct {
     color: Vec3,
     dir: int,
 
-    down_timer: f64,
+    down_timer: u64,
+    just_spawned: bool,
 
     grid: [GRID_HEIGHT][GRID_WIDTH]GridQuad
 }
 
-game_init :: proc () {
-    state.ticker = 0.0
-
-    game.piece = .L
-    game.color = Vec3{ 1.0, 0.0, 0.0 }
-    game.position = { GRID_WIDTH / 2, GRID_HEIGHT - 1 }
+spawn_piece :: proc () {
+    game.piece = rand.choice_enum(Piece)
+    game.color = rand.choice(colors[:])
+    game.position = { GRID_WIDTH / 2,  0 }
     game.dir = 0
+    game.just_spawned = true
+}
+
+restart :: proc () {
+    game.down_timer = sdl.GetTicks()
+
+    for y := 0; y < GRID_HEIGHT; y += 1 {
+        for x := 0; x < GRID_WIDTH; x += 1 {
+            game.grid[y][x].active = false
+        }
+    }
+
+    spawn_piece()
 }
 
 game_update :: proc () {
@@ -170,19 +168,17 @@ game_update :: proc () {
             dir = 0
         }
     } else if input.down {
-        pos.y += -1.0
-        game.down_timer = 0.0 // reset down timer
+        pos.y += 1
+        game.down_timer = sdl.GetTicks() // reset down timer
     } else if input.left {
-        pos.x += -1.0
+        pos.x += -1
     } else if input.right {
-        pos.x += 1.0
+        pos.x += 1
     }
 
-    game.down_timer += sapp.frame_duration()
-
-    if (game.down_timer * 1000) > DOWN_INPUT_MAX_MS {
-        game.down_timer = 0.0
-        pos.y += -1.0
+    if (sdl.GetTicks() - game.down_timer) > DOWN_INPUT_MAX_MS {
+        game.down_timer = sdl.GetTicks()
+        pos.y += 1
     }
 
     p := rotated_piece(game.piece, dirs[dir])
@@ -191,36 +187,36 @@ game_update :: proc () {
     if result == .NONE {
         game.position = pos
         game.dir = dir
+        game.just_spawned = false
     } else if result == .OTHER_PIECE || result == .BOTTOM {
-        
-        // Confirm piece on the grid
-        confirm_piece(game.position, game.dir, game.color)
+        if game.just_spawned {
+            restart()
+        } else {
 
-        // Remove full lines
-        rm_full_lines()
+            // Confirm piece on the grid
+            confirm_piece(game.position, game.dir, game.color)
 
-        // Next piece
-        game.piece = rand.choice_enum(Piece)
-        game.color = rand.choice(colors[:])
-        game.position = { GRID_WIDTH / 2, GRID_HEIGHT - 1 }
-        game.dir = 0
+            // Remove full lines
+            rm_full_lines()
 
-        // TODO: Check if next piece has enough space
+            // Next piece
+            spawn_piece()
+        }
     }
 }
 
 grid_collide_check :: proc (pos: Ivec2, piece: [4]Ivec2) -> GridCheckResult {
     for vec in piece {
-        quad_pos := pos - vec
+        quad_pos := pos + vec
 
-        if quad_pos.x >= GRID_WIDTH {
+        if quad_pos.x > (GRID_WIDTH - 1) {
             return .BORDER
         } else if quad_pos.x < 0 {
             return .BORDER
         } else if quad_pos.y < 0 {
-            return .BOTTOM
-        } else if quad_pos.y >= GRID_HEIGHT {
             return .BORDER
+        } else if quad_pos.y > (GRID_HEIGHT - 1) {
+            return .BOTTOM
         }
 
         if game.grid[quad_pos.y][quad_pos.x].active {
@@ -230,10 +226,19 @@ grid_collide_check :: proc (pos: Ivec2, piece: [4]Ivec2) -> GridCheckResult {
     return .NONE
 }
 
+draw_quad :: proc(pos: Ivec2, color: Vec3) {
+    dst := sdl.FRect{
+        f32(pos.x) * QUAD_SIZE, f32(pos.y) * QUAD_SIZE, 
+        QUAD_SIZE, QUAD_SIZE
+    }
+    sdl.SetTextureColorModFloat(state.tex_atlas, color.r, color.g, color.b)
+    sdl.RenderTexture(state.ren, state.tex_atlas, nil, &dst)
+}
+
 game_draw :: proc () {
     // Draw piece
     for vec in rotated_piece(game.piece, dirs[game.dir]) {
-        draw_quad(game.position - vec, game.color)
+        draw_quad(game.position + vec, game.color)
     }
 
     // Draw grid
@@ -246,14 +251,6 @@ game_draw :: proc () {
             }
         }
     }
-}
-
-draw_quad :: proc (pos: Ivec2, color: Vec3) {
-    state.quads[state.curr_quad_number] = {
-        pos = { f32(pos.x), f32(pos.y) },
-        color = color,
-    } 
-    state.curr_quad_number += 1
 }
 
 rotated_piece :: proc (p: Piece, dir: Direction) -> [4]Ivec2 {
@@ -297,7 +294,7 @@ get_rotated_coord :: proc (i: int, dir: Direction) -> Ivec2 {
 
 confirm_piece :: proc (position: Ivec2, direction: int, color: Vec3) {
     for vec in rotated_piece(game.piece, dirs[direction]) {
-        pos := position - vec
+        pos := position + vec
 
         game.grid[pos.y][pos.x].color = color
         game.grid[pos.y][pos.x].active = true
@@ -315,179 +312,87 @@ rm_full_lines :: proc () {
             }
         }
 
-        if complete {
-            for line := y; line < GRID_HEIGHT; line += 1 {
+        if complete { // if a line is complete
+            for line := y; line > 0; line -= 1 {
                 for lineX := 0; lineX < GRID_WIDTH; lineX += 1 {
 
-                    up_value: GridQuad 
-                    if line + 1 == GRID_HEIGHT {
-                        up_value = GridQuad{ Vec3{ 0, 0, 0 }, false }
-                    } else {
-                        up_value = game.grid[line+1][lineX]
-                    }
+                    up_value := game.grid[line-1][lineX]
                     game.grid[line][lineX] = up_value
                 }
             }
 
-            y -= 1 // for neighbor lines
+            y += 1 // for neighbor lines
         }
     }
 }
 
+game_input :: proc () {
+    e: sdl.Event
+    for sdl.PollEvent(&e) {
+        if e.type == .QUIT {
+            state.quit = true
+        }
 
-init :: proc "c" () {
-    context = runtime.default_context()
-
-    sg.setup({
-        environment = sglue.environment(),
-        logger = { func = slog.func }
-    })
-    
-    vertices := [?]f32 {
-        // pos        uv
-        0.0, 1.0,     0.0, 1.0,
-        1.0, 1.0,     1.0, 1.0,
-        1.0, 0.0,     1.0, 0.0,
-        0.0, 0.0,     0.0, 0.0
-    }
-    state.bind.vertex_buffers[0] = sg.make_buffer({
-        data = { ptr = &vertices, size = size_of(vertices) },
-    })
-
-    // an index buffer with 2 triangles
-    indices := [?]u16 {
-        0, 1, 2,
-        0, 2, 3
-    }
-    state.bind.index_buffer = sg.make_buffer({
-        usage = { index_buffer = true },
-        data = { ptr = &indices, size = size_of(indices) }
-    })
-
-    state.bind.vertex_buffers[1] = sg.make_buffer({
-        size = MAX_QUADS * size_of(Quad),
-        usage = { stream_update = true }
-    })
-
-    // Prepare texture
-    state.bind.views[VIEW_tex] = sg.alloc_view()
-
-    state.bind.samplers[SMP_smp] = sg.make_sampler({})
-
-    stbi.set_flip_vertically_on_load(1)
-    w, h, channels: c.int
-    imgdata := stbi.load("assets/atlas.png", &w, &h, &channels, 4)
-    if imgdata != nil {
-        img := sg.make_image({
-            width = w,
-            height = h,
-            pixel_format = .RGBA8,
-            data = {
-                mip_levels = { 0 = { ptr = imgdata, size = c.size_t(w * h * 4) } }
+        key_down := e.type == .KEY_DOWN 
+        if key_down || e.type == .KEY_UP {
+            #partial switch e.key.scancode {
+            case .RIGHT: input.right = key_down
+            case .LEFT:  input.left = key_down
+            case .DOWN:  input.down = key_down
+            case .UP:  input.up = key_down
             }
-        })
-        stbi.image_free(imgdata)
-
-        sg.init_view(state.bind.views[VIEW_tex], {
-            texture = { image = img }
-        })
-    }
-
-
-    // a shader and pipeline object
-    state.pip = sg.make_pipeline({
-        shader = sg.make_shader(sprite_shader_desc(sg.query_backend())),
-        index_type = .UINT16,
-        layout = {
-            buffers = {
-                // vertex buffer at slot 1 must step per instance
-                1 = { step_func = .PER_INSTANCE },
-            },
-            attrs = {
-                ATTR_sprite_position  = { format = .FLOAT2, buffer_index = 0 },
-                ATTR_sprite_texcoords = { format = .FLOAT2, buffer_index = 0 },
-                ATTR_sprite_instpos   = { format = .FLOAT2, buffer_index = 1 },
-                ATTR_sprite_instcolor = { format = .FLOAT3, buffer_index = 1 },
-            },
-        },
-    })
-
-    state.pass_action = {
-        colors = { 0 = { load_action= .CLEAR, clear_value= {0.2, 0.2, 0.2, 1.0 } } },
-    }
-
-    game_init()
-    game_update()
-}
-
-
-render :: proc () {
-    sg.update_buffer(state.bind.vertex_buffers[1], {
-        ptr = &state.quads,
-        size = c.size_t(state.curr_quad_number * size_of(Quad))
-    })
-
-    proj := glsl.mat4Ortho3d(0.0, VIEWPORT_WIDTH, 0.0, VIEWPORT_HEIGHT, -0.1, 100.0)
-    scaled := glsl.mat4Scale({ QUAD_SIZE, QUAD_SIZE, 1.0 })
-    vs_params := Vs_Params { viewproj = linalg.matrix_flatten(proj * scaled) }
-
-    sg.begin_pass({ action = state.pass_action, swapchain = sglue.swapchain() })
-    sg.apply_pipeline(state.pip)
-    sg.apply_bindings(state.bind)
-    sg.apply_uniforms(UB_vs_params, { ptr = &vs_params, size = size_of(vs_params) })
-    sg.draw(0, 6, state.curr_quad_number)
-    sg.end_pass()
-    sg.commit()
-
-    state.curr_quad_number = 0 // Reset number of quads for drawing
-}
-
-event :: proc "c" (e: ^sapp.Event) {
-    context = runtime.default_context()
-
-    key_down := e.type == .KEY_DOWN 
-    if key_down || e.type == .KEY_UP {
-        #partial switch e.key_code {
-        case .RIGHT: input.right = key_down
-        case .LEFT:  input.left = key_down
-        case .DOWN:  input.down = key_down
-        case .UP:  input.up = key_down
         }
     }
-}
-
-frame :: proc "c" () {
-    context = runtime.default_context()
-
-
-    state.ticker += sapp.frame_duration()
-    if (state.ticker * 1000 ) > GAME_TICK_MS {
-        state.ticker = 0
-        game_update()
-    }
-    game_draw()
-    render()
-}
-
-cleanup :: proc "c" () {
-    context = runtime.default_context()
-
-    sg.shutdown()
 }
 
 main :: proc() {
-    sapp.run({
-        init_cb = init,
-        frame_cb = frame,
-        event_cb = event,
-        cleanup_cb = cleanup,
-        logger = { func = slog.func },
+    ok := sdl.Init(sdl.INIT_VIDEO)
+    if !ok {
+        panic("Can't init SDL3 Video Module")
+    }
+    defer sdl.Quit()
 
-        width = VIEWPORT_WIDTH,
-        height = VIEWPORT_HEIGHT,
-        window_title = "Tetris",
-        icon = { sokol_default = true },
-        enable_clipboard = false,
-        enable_dragndrop = false,
-    })
+    state.win = sdl.CreateWindow("Tetris", VIEWPORT_WIDTH, VIEWPORT_HEIGHT, nil)
+    if state.win == nil {
+        panic("Can't init SDL window")
+    }
+    defer sdl.DestroyWindow(state.win)
+
+    state.ren = sdl.CreateRenderer(state.win, nil)
+    if state.ren == nil {
+        panic("Can't init SDL renderer")
+    }
+    defer sdl.DestroyRenderer(state.ren)
+
+    
+    surface := sdl_img.Load("assets/atlas.png")
+    if surface == nil {
+        panic("Can't load texture: atlas.png")
+    }
+    state.tex_atlas = sdl.CreateTextureFromSurface(state.ren, surface)
+    sdl.SetTextureScaleMode(state.tex_atlas, .NEAREST)
+    sdl.DestroySurface(surface)
+    defer sdl.DestroyTexture(state.tex_atlas)
+
+    restart()
+
+    for !state.quit {
+        startFrameTicks := sdl.GetTicks()
+
+        game_input()
+
+        game_update()
+
+        sdl.SetRenderDrawColor(state.ren, 50, 50, 50, 255)
+        sdl.RenderClear(state.ren)
+
+        game_draw()
+
+        sdl.RenderPresent(state.ren)
+
+        currentFrameTicks := sdl.GetTicks() - startFrameTicks
+        if currentFrameTicks < GAME_TICKS_PER_FRAME {
+            sdl.Delay(u32(GAME_TICKS_PER_FRAME - currentFrameTicks))
+        }
+    }
 }
